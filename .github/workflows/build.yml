@@ -1,0 +1,21 @@
+name: build-brightness
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build driver
+        shell: pwsh
+        run: ./build.ps1
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bl-driver
+          path: |
+            out/*
+      - name: Show tail
+        if: always()
+        shell: pwsh
+        run: Get-ChildItem out -Recurse -File | Select-Object FullName,Length

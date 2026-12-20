@@ -34,6 +34,8 @@ typedef struct _BL_DIAG {
     ULONG64 RsdpPhys;    /* RSDP physical address                */
     ULONG  TablesSeen;   /* ACPI tables walked                   */
     ULONG  NtStatus;     /* last patch attempt status            */
+    ULONG  FirstOff;     /* offset of first matched command      */
+    UCHAR  Ctx[24];      /* bytes around the first match         */
 } BL_DIAG, *PBL_DIAG;
 
 static LONG   g_Percent   = 100;
@@ -44,6 +46,9 @@ static ULONG64 g_DsdtPhys = 0;
 static ULONG  g_DsdtLen   = 0;
 static ULONG64 g_RsdpPhys = 0;
 static LONG   g_LastStatus = 0;
+static ULONG  g_FirstOff  = 0;
+static ULONG  g_CtxLen    = 0;
+static UCHAR  g_Ctx[24]   = { 0 };
 
 /* ---- helpers ---------------------------------------------------------- */
 
@@ -99,29 +104,70 @@ static BOOLEAN IsHex(UCHAR c)
     return ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'));
 }
 
-/* Rewrite every "39 51 xx" ascii command inside buf. Returns hit count. */
-static ULONG PatchBuffer(PUCHAR buf, ULONG len, UCHAR code)
+/*
+ * Rewrite "39 51 xx" ascii commands, but ONLY inside the panel-config XML
+ * text embedded in the table.  The first version scanned the whole table and
+ * happily punched bytes that happened to look like a command inside compiled
+ * AML -> ACPI bugcheck.  Now we require the command to be a line of its own
+ * (leading newline/space, trailing CR/LF) and to live inside a <?xml .. block.
+ */
+static ULONG PatchBuffer(PUCHAR buf, ULONG len, UCHAR code, BOOLEAN apply)
 {
     static const UCHAR pat[6] = { '3', '9', ' ', '5', '1', ' ' };
+    static const UCHAR xmlTag[7] = { '<', '?', 'x', 'm', 'l', '?', '>' };
     static const UCHAR hex[16] = { '0','1','2','3','4','5','6','7',
                                    '8','9','A','B','C','D','E','F' };
     ULONG hits = 0;
     ULONG i;
 
-    if (len < 8) return 0;
+    if (len < 16) return 0;
 
-    for (i = 0; i + 8 <= len; i++) {
-        if (buf[i] != pat[0]) continue;
-        if (!RtlEqualMemory(buf + i, pat, 6)) continue;
-        if (!IsHex(buf[i + 6]) || !IsHex(buf[i + 7])) continue;
-        buf[i + 6] = hex[(code >> 4) & 0xF];
-        buf[i + 7] = hex[code & 0xF];
-        hits++;
+    for (i = 0; i + 16 <= len; i++) {
+        ULONG start, end, j;
+
+        if (!RtlEqualMemory(buf + i, xmlTag, sizeof(xmlTag))) continue;
+
+        /* XML text runs from here to the next </Group> or 8 KB, whichever first */
+        start = i;
+        end = (i + 8192 < len) ? i + 8192 : len;
+        for (j = i; j + 8 <= end; j++) {
+            if (RtlEqualMemory(buf + j, "</Group>", 8)) { end = j + 8; break; }
+        }
+
+        for (j = start; j + 9 <= end; j++) {
+            /* line-anchored: previous byte is CR/LF/space, pattern, 2 hex, CR/LF/space */
+            if (buf[j] != pat[0]) continue;
+            if (!RtlEqualMemory(buf + j, pat, 6)) continue;
+            if (!IsHex(buf[j + 6]) || !IsHex(buf[j + 7])) continue;
+            if (j > 0) {
+                UCHAR prev = buf[j - 1];
+                if (prev != '\n' && prev != '\r' && prev != ' ') continue;
+            }
+            {
+                UCHAR next = buf[j + 8];
+                if (next != '\r' && next != '\n' && next != ' ') continue;
+            }
+            if (apply) {
+                buf[j + 6] = hex[(code >> 4) & 0xF];
+                buf[j + 7] = hex[code & 0xF];
+            }
+            if (g_CtxLen == 0) {
+                ULONG a = (j > 6) ? j - 6 : 0;
+                ULONG n = len - a;
+                if (n > sizeof(g_Ctx)) n = sizeof(g_Ctx);
+                RtlCopyMemory(g_Ctx, buf + a, n);
+                g_CtxLen = n;
+                g_FirstOff = j;
+            }
+            hits++;
+            if (hits >= 16) return hits;   /* sanity cap */
+        }
+        i = end ? end - 1 : i;
     }
     return hits;
 }
 
-static ULONG PatchTableAt(ULONG64 phys, ULONG len, UCHAR code, PUCHAR sigOut)
+static ULONG PatchTableAt(ULONG64 phys, ULONG len, UCHAR code, PUCHAR sigOut, BOOLEAN apply)
 {
     MAP m;
     ULONG hits = 0;
@@ -132,7 +178,7 @@ static ULONG PatchTableAt(ULONG64 phys, ULONG len, UCHAR code, PUCHAR sigOut)
 
     use = len;
     RtlCopyMemory(sigOut, m.Ptr, 4);
-    hits = PatchBuffer(m.Ptr, use, code);
+    hits = PatchBuffer(m.Ptr, use, code, apply);
     UnmapPhys(&m);
     return hits;
 }
@@ -164,7 +210,7 @@ static ULONG64 FindRsdp(void)
 }
 
 /* returns total hits, patches DSDT + every SSDT found */
-static NTSTATUS PatchAllTables(UCHAR code, PULONG pHits)
+static NTSTATUS PatchAllTables(UCHAR code, PULONG pHits, BOOLEAN apply)
 {
     MAP rsdp;
     ULONG64 rsdpPhys;
@@ -175,6 +221,8 @@ static NTSTATUS PatchAllTables(UCHAR code, PULONG pHits)
     NTSTATUS st = STATUS_NOT_FOUND;
 
     *pHits = 0;
+    g_CtxLen = 0;
+    g_FirstOff = 0;
 
     rsdpPhys = FindRsdp();
     g_RsdpPhys = rsdpPhys;
@@ -220,7 +268,7 @@ static NTSTATUS PatchAllTables(UCHAR code, PULONG pHits)
             /* patch SSDTs (panel config may live there on some builds) */
             if (RtlEqualMemory(sig, "SSDT", 4)) {
                 UCHAR s2[8];
-                hits += PatchTableAt(ent, tlen, code, s2);
+                hits += PatchTableAt(ent, tlen, code, s2, apply);
             }
         }
         UnmapPhys(&dir);
@@ -250,7 +298,7 @@ static NTSTATUS PatchAllTables(UCHAR code, PULONG pHits)
         }
         if (RtlEqualMemory(sig, "DSDT", 4) && dsdtLen > 36 && dsdtLen < 16 * 1024 * 1024) {
             UCHAR s3[8];
-            ULONG h1 = PatchTableAt(dsdtPhys, dsdtLen, code, s3);
+            ULONG h1 = PatchTableAt(dsdtPhys, dsdtLen, code, s3, apply);
             hits += h1;
             g_DsdtPhys = dsdtPhys;
             g_DsdtLen  = dsdtLen;
@@ -272,7 +320,7 @@ static NTSTATUS BlSet(UCHAR percent)
 {
     UCHAR code = BlCode(percent);
     ULONG hits = 0;
-    NTSTATUS st = PatchAllTables(code, &hits);
+    NTSTATUS st = PatchAllTables(code, &hits, TRUE);
 
     g_Percent = percent;
     g_Code    = code;
@@ -328,6 +376,8 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             d->RsdpPhys   = g_RsdpPhys;
             d->TablesSeen = g_Tables;
             d->NtStatus   = (ULONG)g_LastStatus;
+            d->FirstOff   = g_FirstOff;
+            RtlCopyMemory(d->Ctx, g_Ctx, sizeof(d->Ctx));
             info = sizeof(*d);
             st = STATUS_SUCCESS;
         } else {
@@ -342,7 +392,7 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             ULONG hits = 0;
             UCHAR code = g_Code ? g_Code : 0xFF;
             ULONG before = g_Hits;
-            NTSTATUS st2 = PatchAllTables(code, &hits);
+            NTSTATUS st2 = PatchAllTables(code, &hits, FALSE);
             d = (PBL_DIAG)Irp->AssociatedIrp.SystemBuffer;
             RtlZeroMemory(d, sizeof(*d));
             d->Percent    = (ULONG)g_Percent;
@@ -353,6 +403,8 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             d->RsdpPhys   = g_RsdpPhys;
             d->TablesSeen = g_Tables;
             d->NtStatus   = (ULONG)st2;
+            d->FirstOff   = g_FirstOff;
+            RtlCopyMemory(d->Ctx, g_Ctx, sizeof(d->Ctx));
             g_Hits = before;
             (void)st2;
             info = sizeof(*d);
@@ -407,11 +459,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = DispatchCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchIoctl;
 
-    /* prime the cache so IOCTL_BL_GET has something to report */
-    {
-        ULONG hits = 0;
-        PatchAllTables(g_Code, &hits);
-    }
-
+    /* never touch ACPI memory at load time - only on an explicit IOCTL */
     return STATUS_SUCCESS;
 }
